@@ -44,7 +44,7 @@ is dropped after 60 seconds and the client reconnects with backoff.
 You need a Rust toolchain ([rustup.rs](https://rustup.rs)).
 
 ```sh
-git clone <repository-url> mtunnel
+git clone https://github.com/MichaelAnckaert/mtunnel.git
 cd mtunnel
 cargo build --release
 ```
