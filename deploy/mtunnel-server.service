@@ -1,0 +1,39 @@
+# /etc/systemd/system/mtunnel-server.service
+[Unit]
+Description=mtunnel server (HTTPS tunnels)
+Documentation=https://github.com/MichaelAnckaert/mtunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/mtunnel-server.sh
+# SIGHUP makes the server reload its certificate.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+
+User=mtunnel
+Group=mtunnel
+# Group that can read /etc/letsencrypt/{live,archive} (see README).
+SupplementaryGroups=ssl-cert
+
+# Hardening. The default ports (8443, 7835) are above 1024, so no extra
+# capabilities are needed.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

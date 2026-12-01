@@ -88,6 +88,30 @@ certbot certonly --dns-cloudflare \
   -d '*.example.com'
 ```
 
+**Hetzner DNS** has no certbot plugin. Use
+[`deploy/certbot-hetzner-dns-hook.sh`](deploy/certbot-hetzner-dns-hook.sh)
+with certbot's manual mode instead. It creates the TXT record through the
+Hetzner Cloud API, works out the zone by itself (`tunnel.example.com` may be
+its own zone or a name inside `example.com`), and waits until every
+nameserver serves the record. It needs `curl`, `jq` and `dig`.
+
+```sh
+install -d -m 700 /etc/letsencrypt/hetzner
+install -m 700 deploy/certbot-hetzner-dns-hook.sh /etc/letsencrypt/hetzner/
+echo "HCLOUD_TOKEN=<read/write API token>" > /etc/letsencrypt/hetzner/env
+chmod 600 /etc/letsencrypt/hetzner/env
+
+certbot certonly --manual --preferred-challenges dns \
+  --manual-auth-hook    "/etc/letsencrypt/hetzner/certbot-hetzner-dns-hook.sh auth" \
+  --manual-cleanup-hook "/etc/letsencrypt/hetzner/certbot-hetzner-dns-hook.sh cleanup" \
+  -d '*.tunnel.example.com' --cert-name tunnel.example.com
+```
+
+Add `--test-cert` while you experiment, to use the Let's Encrypt staging
+environment. Staging certificates are **not trusted** by browsers or the
+mtunnel client (`UnknownIssuer`). When you switch to production, run the
+command again without `--test-cert` and with `--force-renewal`.
+
 Any PEM certificate chain and private key work (RSA, ECDSA or Ed25519).
 
 ### 3. Run the server
@@ -140,37 +164,82 @@ tunnels stay connected. To apply a renewal right away, add a certbot deploy hook
 systemctl kill -s HUP mtunnel-server
 ```
 
-### Running with systemd
+When running behind nginx, use [`deploy/certbot-deploy-hook.sh`](deploy/certbot-deploy-hook.sh)
+instead; it reloads nginx too.
 
-```ini
-# /etc/systemd/system/mtunnel-server.service
-[Unit]
-Description=mtunnel server
-After=network-online.target
-Wants=network-online.target
+## Deployment behind nginx (recommended if you already run a web server)
 
-[Service]
-ExecStart=/usr/local/bin/mtunnel-server
-Environment=MTUNNEL_DOMAIN=example.com
-Environment=MTUNNEL_CERT=/etc/letsencrypt/live/example.com/fullchain.pem
-Environment=MTUNNEL_KEY=/etc/letsencrypt/live/example.com/privkey.pem
-# Contains: MTUNNEL_TOKENS=token1,token2
-EnvironmentFile=/etc/mtunnel/secrets.env
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-User=mtunnel
-Restart=always
+If nginx already owns ports 80 and 443, let it handle `*.tunnel.example.com`
+and pass the traffic on to mtunnel-server on `127.0.0.1:8443`. Your other sites
+are unaffected. As a bonus, visitors get HTTP/2 and your apps receive
+`X-Forwarded-For` / `X-Forwarded-Proto` headers.
 
-[Install]
-WantedBy=multi-user.target
-```
+The [`deploy/`](deploy/) folder has everything you need:
 
-Make sure the `mtunnel` user can read the certificate and key. For example,
-add it to a group that can read `/etc/letsencrypt/{live,archive}`.
+| File | Install as |
+|------|------------|
+| [`nginx/mtunnel.conf`](deploy/nginx/mtunnel.conf) | `/etc/nginx/conf.d/mtunnel.conf` |
+| [`mtunnel-server.env.example`](deploy/mtunnel-server.env.example) | `/etc/mtunnel/mtunnel-server.env` |
+| [`mtunnel-server.sh`](deploy/mtunnel-server.sh) | `/usr/local/bin/mtunnel-server.sh` (startup script: checks the config, then starts the server) |
+| [`mtunnel-server.service`](deploy/mtunnel-server.service) | `/etc/systemd/system/mtunnel-server.service` |
+| [`certbot-deploy-hook.sh`](deploy/certbot-deploy-hook.sh) | `/etc/letsencrypt/renewal-hooks/deploy/mtunnel.sh` |
+| [`certbot-hetzner-dns-hook.sh`](deploy/certbot-hetzner-dns-hook.sh) | `/etc/letsencrypt/hetzner/` (only for Hetzner DNS, see [Wildcard certificate](#2-wildcard-certificate)) |
+
+Replace `tunnel.example.com` with your domain, then run, as root, from the repository:
 
 ```sh
+DOMAIN=tunnel.example.com
+
+# Binary and startup script
+install -m 755 target/release/mtunnel-server deploy/mtunnel-server.sh /usr/local/bin/
+
+# Service user that can read the certificates (Debian's ssl-cert group)
+useradd --system --no-create-home --shell /usr/sbin/nologin mtunnel
+chgrp -R ssl-cert /etc/letsencrypt/live /etc/letsencrypt/archive
+chmod -R g+rX /etc/letsencrypt/live /etc/letsencrypt/archive
+
+# Configuration (then set MTUNNEL_TOKENS in it)
+install -d -m 750 -g mtunnel /etc/mtunnel
+sed "s/tunnel.example.com/$DOMAIN/g" deploy/mtunnel-server.env.example \
+  | install -m 640 -g mtunnel /dev/stdin /etc/mtunnel/mtunnel-server.env
+editor /etc/mtunnel/mtunnel-server.env
+
+# nginx
+sed "s/tunnel.example.com/$DOMAIN/g" deploy/nginx/mtunnel.conf > /etc/nginx/conf.d/mtunnel.conf
+nginx -t && systemctl reload nginx
+
+# Service and renewal hook
+install -m 644 deploy/mtunnel-server.service /etc/systemd/system/
+install -m 755 deploy/certbot-deploy-hook.sh /etc/letsencrypt/renewal-hooks/deploy/mtunnel.sh
 systemctl daemon-reload
 systemctl enable --now mtunnel-server
 journalctl -u mtunnel-server -f
+```
+
+Open port 7835 (client connections) in your firewall. Ports 80 and 443 stay with nginx.
+
+> **Note:** don't put mtunnel behind an nginx `upstream {}` block with
+> `keepalive`. nginx reuses idle upstream connections regardless of SNI, which
+> would send requests for one tunnel into another.
+
+## Standalone deployment
+
+Without nginx, mtunnel-server can own ports 80 and 443 itself. Use the same
+files, but leave out the nginx config, and in `/etc/mtunnel/mtunnel-server.env`:
+
+```sh
+MTUNNEL_HTTPS_ADDR=0.0.0.0:443
+MTUNNEL_HTTP_ADDR=0.0.0.0:80
+MTUNNEL_NO_HTTP=false
+#MTUNNEL_PUBLIC_PORT=     # not needed
+```
+
+and let the service bind privileged ports by adding this to `[Service]` in the
+unit (`systemctl edit mtunnel-server`):
+
+```ini
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ```
 
 ## Client usage
@@ -239,9 +308,9 @@ curl --cacert ca.pem --resolve demo.test.local:8443:127.0.0.1 https://demo.test.
 
 ## Limitations
 
-- **HTTP/1.1 only.** The server offers only HTTP/1.1 to browsers, because many
+- **HTTP/1.1 only** when standalone (behind nginx, visitors get HTTP/2). The server offers only HTTP/1.1 to browsers, because many
   local dev servers can't handle HTTP/2.
-- **No `X-Forwarded-*` headers.** Requests reach your app unchanged. The `Host`
+- **No `X-Forwarded-*` headers** when standalone (behind nginx you get them). Requests reach your app unchanged. The `Host`
   header is the public hostname and the source address is the client's
   connection.
 - **One TLS handshake per visitor connection** between client and server.
@@ -254,6 +323,7 @@ curl --cacert ca.pem --resolve demo.test.local:8443:127.0.0.1 https://demo.test.
 crates/proto    wire protocol (length-prefixed JSON frames) and shared helpers
 crates/server   mtunnel-server: hostname routing, control sessions, cert reload, HTTP redirect
 crates/client   mtunnel: CLI, reconnect loop, local forwarding
+deploy/         nginx config, startup script, systemd unit, certbot hooks
 ```
 
 ## Development
