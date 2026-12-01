@@ -1,0 +1,21 @@
+[package]
+name = "mtunnel"
+description = "mtunnel client: expose local ports over HTTPS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mtunnel"
+path = "src/main.rs"
+
+[dependencies]
+mtunnel-proto.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+webpki-roots.workspace = true
